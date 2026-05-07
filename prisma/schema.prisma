@@ -1,0 +1,89 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Flashcard model for storing quiz questions and answers
+model FlashCard {
+  id        Int     @id @default(autoincrement())
+  question  String
+  answer    String
+  category  String  // React, Next.js, TypeScript, Database, All
+  difficulty String // easy, medium, hard
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([category])
+}
+
+// Game room model for multiplayer sessions
+model GameRoom {
+  id        String   @id @default(uuid())
+  code      String   @unique  // 8-character room code for easy sharing
+  name      String
+  category  String   // Category selected for the room
+  maxPlayers Int     @default(4)
+  currentCardIndex Int @default(0)
+  gameStatus String  @default("LOBBY") // LOBBY, IN_PROGRESS, FINISHED
+  creatorId String   // ID of player who created the room
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  expiresAt DateTime // Room expires after 24 hours
+
+  // Relations
+  players   Player[]
+
+  @@index([code])
+  @@index([gameStatus])
+  @@index([expiresAt])
+}
+
+// Player model for tracking players in rooms
+model Player {
+  id        String   @id @default(uuid())
+  name      String
+  score     Int      @default(0)
+  answered  Boolean  @default(false)
+  correctAnswer Boolean?
+  isReady   Boolean  @default(true) // For lobby state
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  roomId    String
+  room      GameRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId])
+  @@unique([roomId, name]) // Unique player name per room
+}
+
+// User model for future authentication and stats tracking
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  name      String?
+  password  String   // Hash passwords in production!
+  score     Int      @default(0)
+  gamesPlayed Int    @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Game history for tracking past games
+model GameSession {
+  id        String   @id @default(uuid())
+  category  String
+  totalCards Int
+  finalRanking String // JSON array of player rankings
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([createdAt])
+}
