@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { ChevronRight, Users, Trophy, RotateCcw, LogOut } from "lucide-react";
 import { io, Socket } from "socket.io-client";
 import FlashCard from "@/components/FlashCard";
 import ProgressBar from "@/components/ProgressBar";
 import GameLobby from "@/components/GameLobby";
+import { generateQuizOptions } from "@/lib/quizOptions";
 
 interface Player {
   id: string;
@@ -50,28 +51,26 @@ export default function MultiplayerGame({
   const [gameFinished, setGameFinished] = useState(false);
   const [gameStarted, setGameStarted] = useState(false);
   const [inLobby, setInLobby] = useState(true);
-  const [answerSelected, setAnswerSelected] = useState(false);
 
-  // Generate multiple choice options from available cards
-  const generateOptions = (correctAnswer: string): string[] => {
-    // Get other card answers as options (excluding current)
-    const otherAnswers = cards
-      .filter((_, idx) => idx !== currentIndex)
-      .map((card) => card.answer)
-      .slice(0, 3);
+  // Selections keyed by card id. This survives parent re-renders triggered
+  // by socket broadcasts and serves as the single source of truth for the
+  // per-card "have I answered yet?" idempotency check.
+  const [answersByCard, setAnswersByCard] = useState<Record<number, string>>({});
 
-    // If we don't have enough other answers, use some repeated
-    while (otherAnswers.length < 3) {
-      const randomCard = cards[Math.floor(Math.random() * cards.length)];
-      if (!otherAnswers.includes(randomCard.answer)) {
-        otherAnswers.push(randomCard.answer);
-      }
-    }
+  // Memoized options for the current card. Must live above all early-return
+  // branches so React's hook order is stable across renders. Order is
+  // derived deterministically from card.id so every player sees the same
+  // option order — fixes the cross-client option-mismatch bug.
+  const currentCardForOptions = cards[currentIndex];
+  const currentOptions = useMemo(() => {
+    if (!currentCardForOptions) return [] as string[];
+    return generateQuizOptions(currentCardForOptions, cards);
+  }, [currentCardForOptions, cards]);
 
-    // Combine correct answer with wrong answers and shuffle
-    const allOptions = [correctAnswer, ...otherAnswers.slice(0, 3)];
-    return allOptions.sort(() => Math.random() - 0.5);
-  };
+  const currentSelection = currentCardForOptions
+    ? answersByCard[currentCardForOptions.id] ?? null
+    : null;
+  const answerSelected = currentSelection !== null;
 
   // Fetch cards and setup socket
   useEffect(() => {
@@ -208,40 +207,32 @@ export default function MultiplayerGame({
     );
   }
 
-  const handleSelectAnswer = (isCorrect: boolean) => {
-    setAnswerSelected(true);
-
-    // Only update score if answer is correct
-    if (isCorrect && socket) {
-      const currentPlayer = players.find((p) => p.id === playerId);
-      const newScore = (currentPlayer?.score || 0) + 1;
-
+  const handleSelectAnswer = (option: string) => {
+    const card = cards[currentIndex];
+    if (!card) return;
+    // Authoritative per-card idempotency — re-clicks on the same card after
+    // any number of re-renders are no-ops.
+    if (answersByCard[card.id]) return;
+    setAnswersByCard((prev) => ({ ...prev, [card.id]: option }));
+    if (socket) {
+      // Server is now the score authority. Client only reports
+      // (cardId, isCorrect); the server tracks answeredCards and computes
+      // score = count of correct answers, idempotently.
       socket.emit("answer_selected", {
         roomId,
         playerId,
-        isCorrect: true,
-        newScore,
-      });
-    } else if (!isCorrect && socket) {
-      // Answer is incorrect, don't add to score but still emit for tracking
-      const currentPlayer = players.find((p) => p.id === playerId);
-
-      socket.emit("answer_selected", {
-        roomId,
-        playerId,
-        isCorrect: false,
-        newScore: currentPlayer?.score || 0,
+        cardId: card.id,
+        isCorrect: option === card.answer,
       });
     }
   };
 
-
-
   const handleNext = () => {
     if (currentIndex < cards.length - 1) {
-      // Update local state independently - each player navigates at their own pace
+      // Per-player navigation. No need to reset selection state — it's
+      // keyed by cardId, so moving to a new card naturally surfaces the
+      // unanswered slot for that card.
       setCurrentIndex(currentIndex + 1);
-      setAnswerSelected(false); // Reset for next card
     } else {
       // Game finished - notify socket server
       if (socket) {
@@ -449,7 +440,8 @@ export default function MultiplayerGame({
               answer={currentCard.answer}
               category={currentCard.category}
               difficulty={currentCard.difficulty}
-              options={generateOptions(currentCard.answer)}
+              options={currentOptions}
+              selectedAnswer={currentSelection}
               onSelectAnswer={handleSelectAnswer}
             />
           )}

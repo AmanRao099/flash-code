@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { ChevronLeft, ChevronRight, RotateCcw, Brain, Users, Gamepad2 } from "lucide-react";
 import FlashCard from "@/components/FlashCard";
@@ -8,6 +8,7 @@ import ProgressBar from "@/components/ProgressBar";
 import CategoryCard from "@/components/CategoryCard";
 import MultiplayerLobby from "@/components/MultiplayerLobby";
 import MultiplayerGame from "@/components/MultiplayerGame";
+import { generateQuizOptions } from "@/lib/quizOptions";
 
 interface FlashCardData {
   id: number;
@@ -46,29 +47,11 @@ export default function Home() {
   const [answeredCards, setAnsweredCards] = useState<Set<number>>(
     new Set()
   );
+  // Selection keyed by card id — survives renders, prevents double-scoring
+  // if the user clicks twice before React commits.
+  const [selectionsByCard, setSelectionsByCard] = useState<Record<number, string>>({});
   const [gameMode, setGameMode] = useState<"menu" | "single" | "multiplayer-lobby" | "multiplayer-game">("menu");
   const [multiplayerData, setMultiplayerData] = useState<{ roomId: string; playerName: string; playerId: string; category: string; isCreator: boolean; roomCode: string } | null>(null);
-
-  // Generate multiple choice options from available cards
-  const generateOptions = (correctAnswer: string, cardIndex: number): string[] => {
-    // Get other card answers as options (excluding current)
-    const otherAnswers = cards
-      .filter((_, idx) => idx !== cardIndex)
-      .map((card) => card.answer)
-      .slice(0, 3);
-
-    // If we don't have enough other answers, use some repeated
-    while (otherAnswers.length < 3) {
-      const randomCard = cards[Math.floor(Math.random() * cards.length)];
-      if (!otherAnswers.includes(randomCard.answer)) {
-        otherAnswers.push(randomCard.answer);
-      }
-    }
-
-    // Combine correct answer with wrong answers and shuffle
-    const allOptions = [correctAnswer, ...otherAnswers.slice(0, 3)];
-    return allOptions.sort(() => Math.random() - 0.5);
-  };
 
   // Fetch flashcards based on selected category
   useEffect(() => {
@@ -84,6 +67,7 @@ export default function Home() {
         setCurrentIndex(0);
         setScore(0);
         setAnsweredCards(new Set());
+        setSelectionsByCard({});
         setShowResults(false);
       } catch (error) {
         console.error("Failed to fetch flashcards:", error);
@@ -131,6 +115,7 @@ export default function Home() {
     setCurrentIndex(0);
     setScore(0);
     setAnsweredCards(new Set());
+    setSelectionsByCard({});
     setShowResults(false);
     setCards([]);
   };
@@ -161,6 +146,16 @@ export default function Home() {
     ...cat,
     count: cards.filter((c) => c.category === cat.title).length,
   }));
+
+  // Deterministic, memoized options for the current card. Replaces the
+  // inline Math.random-based generator that (a) reshuffled buttons on
+  // every render, (b) infinite-looped on small datasets like the
+  // 2-card TypeScript category.
+  const currentOptions = useMemo(() => {
+    if (!currentCard) return [] as string[];
+    return generateQuizOptions(currentCard, cards);
+  }, [currentCard, cards]);
+  const currentSelection = currentCard ? selectionsByCard[currentCard.id] ?? null : null;
 
   // Game Mode Selection
   if (gameMode === "menu") {
@@ -445,13 +440,21 @@ export default function Home() {
               answer={currentCard.answer}
               category={currentCard.category}
               difficulty={currentCard.difficulty}
-              options={generateOptions(currentCard.answer, currentIndex)}
+              options={currentOptions}
+              selectedAnswer={currentSelection}
               onFlip={handleCardAnswered}
-              onSelectAnswer={(isCorrect) => {
-                if (isCorrect && !answeredCards.has(currentIndex)) {
-                  setScore(score + 1);
-                  answeredCards.add(currentIndex);
-                  setAnsweredCards(new Set(answeredCards));
+              onSelectAnswer={(option) => {
+                if (selectionsByCard[currentCard.id]) return; // idempotent per card
+                const isCorrect = option === currentCard.answer;
+                setSelectionsByCard((prev) => ({ ...prev, [currentCard.id]: option }));
+                if (isCorrect) {
+                  // Use functional setState to avoid stale-closure double-counting.
+                  setScore((s) => s + 1);
+                  setAnsweredCards((prev) => {
+                    const next = new Set(prev);
+                    next.add(currentCard.id);
+                    return next;
+                  });
                 }
               }}
             />

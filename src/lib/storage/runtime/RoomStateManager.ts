@@ -24,8 +24,15 @@ import { LockManager } from "../engine";
 export interface ActivePlayer {
   id: string;
   name: string;
-  score: number;
-  answered: boolean;
+  score: number;             // derived: count of correct entries in answeredCards
+  answered: boolean;         // true once the player has answered at least one card
+  // Per-card answer tracking. Keyed by card id (Int from the flashcard
+  // record). The server uses this for two things:
+  //   1. Idempotency — re-emits for the same (player, card) are dropped,
+  //      so a runaway client re-click can never double-score.
+  //   2. Authoritative scoring — score = number of "correct" entries here.
+  //      The client no longer computes its own score.
+  answeredCards: Record<number, "correct" | "wrong">;
 }
 
 export interface ActiveRoomState {
@@ -79,6 +86,7 @@ export class RoomStateManager {
             name: p.name,
             score: 0,                  // ephemeral score, matches prior DB behavior
             answered: false,
+            answeredCards: {},
           };
         }
       }
@@ -110,8 +118,8 @@ export class RoomStateManager {
       }
       const existing = state.players[player.id];
       state.players[player.id] = existing
-        ? { ...existing, name: player.name }          // preserve in-flight score on reconnect
-        : { ...player };
+        ? { ...existing, name: player.name }          // preserve in-flight score + answeredCards on reconnect
+        : { ...player, answeredCards: {} };
       if (isCreator) state.creatorId = player.id;
       return state;
     });
@@ -149,6 +157,34 @@ export class RoomStateManager {
         this.rooms.delete(roomId);
       }
     });
+  }
+
+  // Record an answer for (playerId, cardId). Idempotent — the first answer
+  // wins, all subsequent emits for the same pair are dropped. Returns
+  // `true` if state changed, `false` if it was a no-op. The server is now
+  // the score authority: score is derived as the number of "correct"
+  // entries in `answeredCards`.
+  async recordAnswer(
+    roomId: string,
+    playerId: string,
+    cardId: number,
+    isCorrect: boolean
+  ): Promise<boolean> {
+    let changed = false;
+    await this.mutate(roomId, (state) => {
+      const p = state.players[playerId];
+      if (!p) return;
+      if (p.answeredCards[cardId] !== undefined) return; // already answered this card
+      p.answeredCards[cardId] = isCorrect ? "correct" : "wrong";
+      let correctCount = 0;
+      for (const v of Object.values(p.answeredCards)) {
+        if (v === "correct") correctCount++;
+      }
+      p.score = correctCount;
+      p.answered = true;
+      changed = true;
+    });
+    return changed;
   }
 
   // Persist final scores when a game completes. Called from the
@@ -207,6 +243,7 @@ export class RoomStateManager {
             name: p.name,
             score: 0,
             answered: false,
+            answeredCards: {},
           };
         }
       }

@@ -70,7 +70,7 @@ const ioHandler = async (req: NextApiRequest, res: NextApiResponse): Promise<voi
 
       await roomState.addOrTouchPlayer(
         roomId,
-        { id: playerId, name: playerName, score: 0, answered: false },
+        { id: playerId, name: playerName, score: 0, answered: false, answeredCards: {} },
         Boolean(isCreator)
       );
 
@@ -95,24 +95,26 @@ const ioHandler = async (req: NextApiRequest, res: NextApiResponse): Promise<voi
       });
     });
 
-    // Two events with identical effect — keep both for client compat.
-    const handleScoreEvent = async (data: { roomId: string; playerId: string; score?: number; newScore?: number }) => {
-      const { roomId, playerId } = data ?? {};
-      if (!roomId || !playerId) return;
-      const score = typeof data.newScore === "number" ? data.newScore : (data.score ?? 0);
-      await roomState.mutate(roomId, (s) => {
-        const p = s.players[playerId];
-        if (p) {
-          p.score = score;
-          p.answered = true;
-        }
-      });
-      io.to(roomId).emit("score_updated", { players: roomState.snapshotPlayers(roomId) });
-    };
+    // The client is no longer the score authority. It reports
+    // (cardId, isCorrect); the server tracks per-card answer status in
+    // RoomStateManager.answeredCards and derives score = # of correct
+    // entries. This makes the handler idempotent: a re-emit for the same
+    // (player, card) — common when the UI rerenders mid-click — is a no-op
+    // rather than a score corruption.
+    socket.on("answer_selected", async (data: { roomId: string; playerId: string; cardId: number; isCorrect: boolean }) => {
+      const { roomId, playerId, cardId, isCorrect } = data ?? {};
+      if (!roomId || !playerId || typeof cardId !== "number") return;
+      const changed = await roomState.recordAnswer(roomId, playerId, cardId, !!isCorrect);
+      if (changed) {
+        io.to(roomId).emit("score_updated", { players: roomState.snapshotPlayers(roomId) });
+      }
+    });
 
-    socket.on("card_flipped", handleScoreEvent);
-    socket.on("answer_selected", handleScoreEvent);
-
+    // `card_flipped` was a separate code path in the legacy client but did
+    // the same blind score-overwrite. It's no longer wired from the
+    // client; if a stale client still emits it, we ignore the payload
+    // rather than corrupting scores.
+    socket.on("card_flipped", () => { /* deprecated — see answer_selected */ });
     socket.on("next_card", () => { /* per-player navigation — no server state */ });
 
     socket.on("game_finished", async (data: { roomId: string; playerId: string; finalScore: number }) => {
