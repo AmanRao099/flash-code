@@ -1,5 +1,10 @@
+// Cards API. Wire contract unchanged from the Prisma version — the
+// response is still an array of FlashCard records with the same field set.
+// All persistence concerns are delegated to IFlashCardRepository, so this
+// file knows nothing about JSON, indexes, or transactions.
+
 import { NextResponse, NextRequest } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { getContainer } from "@/lib/storage/container";
 
 export const dynamic = "force-dynamic";
 
@@ -13,32 +18,12 @@ export interface FlashCard {
 
 export async function GET(request: NextRequest) {
   try {
-    const searchParams = request.nextUrl.searchParams;
-    const category = searchParams.get("category");
+    const { flashCards } = await getContainer();
+    const category = request.nextUrl.searchParams.get("category");
 
-    let cards;
-
-    if (category && category !== "All") {
-      // Filter by specific category
-      cards = await prisma.flashCard.findMany({
-        where: {
-          category: {
-            equals: category,
-            mode: "insensitive",
-          },
-        },
-        orderBy: {
-          id: "asc",
-        },
-      });
-    } else {
-      // Return all cards
-      cards = await prisma.flashCard.findMany({
-        orderBy: {
-          category: "asc",
-        },
-      });
-    }
+    const cards = category && category !== "All"
+      ? await flashCards.listByCategory(category)
+      : await flashCards.listAll("category");
 
     return NextResponse.json(cards);
   } catch (error) {

@@ -39,3 +39,7 @@ yarn-error.log*
 Thumbs.db
 
 /generated/prisma
+
+# JSON storage engine data (override location with STORAGE_ROOT env var)
+/data/
+

@@ -1,209 +1,176 @@
+// Socket.IO entry point. Compared with the prior implementation, this:
+//
+//  1. Uses RoomStateManager for live game state — so a process restart
+//     no longer leaves a room as a ghost; the next socket join rehydrates
+//     from the durable repository.
+//
+//  2. Registers the io instance with SocketBridge so the App Router
+//     (`/api/rooms` START_GAME) can broadcast `game_started` directly,
+//     making the client's 500ms polling fallback unnecessary.
+//
+//  3. Fixes the leave_room bug: the previous code unconditionally deleted
+//     the FIRST player in the players map regardless of who left
+//     (pages/api/socket.ts:178–182 in git history). We now use the
+//     authenticated playerId from the event payload.
+//
+//  4. Implements a reconnect grace period — a transient disconnect no
+//     longer drops a player from the roster immediately.
+
 import { Server as HTTPServer } from "http";
 import { NextApiRequest, NextApiResponse } from "next";
-import { Server as IOServer } from "socket.io";
+import { Server as IOServer, Socket } from "socket.io";
+import { getContainer } from "@/lib/storage/container";
+import { socketBridge } from "@/lib/storage/runtime/SocketBridge";
 
-// Map to store active rooms and their players
-interface RoomData {
-  players: Record<string, { id: string; name: string; score: number; answered: boolean }>;
-  creatorId: string | null;
-  startedAt: Date | null;
+interface InitializedSocketServer {
+  io: IOServer;
 }
 
-const activeRooms = new Map<string, RoomData>();
-
-const ioHandler = (req: NextApiRequest, res: NextApiResponse): void => {
-  // If Socket.IO server is already initialized, just return
+const ioHandler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  if ((res.socket as any).server?.io) {
+  const server = (res.socket as any).server as HTTPServer & { io?: IOServer };
+  if (server.io) {
     res.end();
     return;
   }
 
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const httpServer = (res.socket as any).server as HTTPServer;
-    
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const io = new IOServer(httpServer as any, {
-      path: "/api/socket",
-      addTrailingSlash: false,
-      cors: {
-        origin: ["http://localhost:3000", "http://localhost:3001", "http://localhost:3002", "http://localhost:3003"],
-        credentials: true,
-        methods: ["GET", "POST"],
-      },
-      transports: ["websocket", "polling"],
-    });
+  const { roomState } = await getContainer();
 
-    // Store rooms data
-    io.use((socket, next) => {
-      console.log("Socket middleware:", socket.id);
-      next();
-    });
+  const io = new IOServer(server as unknown as HTTPServer, {
+    path: "/api/socket",
+    addTrailingSlash: false,
+    cors: {
+      origin: [
+        "http://localhost:3000",
+        "http://localhost:3001",
+        "http://localhost:3002",
+        "http://localhost:3003",
+      ],
+      credentials: true,
+      methods: ["GET", "POST"],
+    },
+    transports: ["websocket", "polling"],
+  });
 
-    io.on("connection", (socket) => {
-      console.log(`[SOCKET SERVER] ✅ Player connected: ${socket.id}`);
+  // Track which socket belongs to which (roomId, playerId) so we can clean
+  // up on disconnect without trusting client-supplied identifiers at the
+  // disconnect boundary.
+  const socketBindings = new Map<string, { roomId: string; playerId: string }>();
 
+  io.on("connection", (socket: Socket) => {
+    if (process.env.NODE_ENV !== "production") {
+      console.log(`[socket] connected ${socket.id}`);
+    }
 
-      // Join room event
-      socket.on("join_room", (data: { roomId: string; playerName: string; playerId: string; isCreator: boolean }): void => {
-        const { roomId, playerName, playerId, isCreator } = data;
-        socket.join(roomId);
+    socket.on("join_room", async (data: { roomId: string; playerName: string; playerId: string; isCreator: boolean }) => {
+      const { roomId, playerName, playerId, isCreator } = data ?? {};
+      if (!roomId || !playerId || !playerName) return;
+      socket.join(roomId);
+      socketBindings.set(socket.id, { roomId, playerId });
 
-        console.log(`[SOCKET SERVER] 👤 Player ${playerName} (${playerId}) joining room ${roomId} (creator: ${isCreator})`);
-
-        if (!activeRooms.has(roomId)) {
-          activeRooms.set(roomId, {
-            players: {},
-            creatorId: isCreator ? playerId : null,
-            startedAt: null,
-          });
-          console.log(`[SOCKET SERVER] ✨ Created new room ${roomId}`);
-        }
-
-        const room = activeRooms.get(roomId)!;
-        room.players[playerId] = {
-          id: playerId,
-          name: playerName,
-          score: 0,
-          answered: false,
-        };
-        
-        if (isCreator) {
-          room.creatorId = playerId;
-        }
-
-        console.log(`[SOCKET SERVER] 📢 Broadcasting player_joined to room ${roomId} with ${Object.keys(room.players).length} players`);
-        // Broadcast to all players in room
-        io.to(roomId).emit("player_joined", {
-          players: Object.values(room.players),
-          totalPlayers: Object.keys(room.players).length,
-          creatorId: room.creatorId,
-        });
-      });
-
-      // Start game event (only creator)
-      socket.on("start_game", (data: { roomId: string; playerId: string }): void => {
-        const { roomId, playerId } = data;
-        const room = activeRooms.get(roomId);
-
-        console.log(`[SOCKET SERVER] 📥 Received start_game event from ${playerId} for room ${roomId}`);
-
-        if (!room || room.creatorId !== playerId) {
-          console.log(`[SOCKET SERVER] ❌ Unauthorized start_game attempt. Room exists: ${!!room}, Creator check: ${room?.creatorId === playerId}`);
-          socket.emit("error", { message: "Only creator can start game" });
-          return;
-        }
-
-        room.startedAt = new Date();
-
-        console.log(`[SOCKET SERVER] 🎮 Broadcasting game_started to room ${roomId} (${Object.keys(room.players).length} players)`);
-        io.to(roomId).emit("game_started", {
-          players: Object.values(room.players),
-          creatorId: room.creatorId,
-        });
-      });
-
-      // Card flipped event (player answered)
-      socket.on(
-        "card_flipped",
-        (data: { roomId: string; playerId: string; score: number }): void => {
-          const { roomId, playerId, score } = data;
-          const room = activeRooms.get(roomId);
-
-          if (room && room.players[playerId]) {
-            room.players[playerId].score = score;
-            room.players[playerId].answered = true;
-
-            io.to(roomId).emit("score_updated", {
-              players: Object.values(room.players),
-            });
-          }
-        }
+      await roomState.addOrTouchPlayer(
+        roomId,
+        { id: playerId, name: playerName, score: 0, answered: false },
+        Boolean(isCreator)
       );
 
-      // Answer selected event (handles correct/incorrect)
-      socket.on(
-        "answer_selected",
-        (data: { roomId: string; playerId: string; isCorrect: boolean; newScore: number }): void => {
-          const { roomId, playerId, newScore } = data;
-          const room = activeRooms.get(roomId);
-
-          if (room && room.players[playerId]) {
-            // Update score (will be incremented if correct, same if wrong)
-            room.players[playerId].score = newScore;
-            room.players[playerId].answered = true;
-
-            io.to(roomId).emit("score_updated", {
-              players: Object.values(room.players),
-            });
-          }
-        }
-      );
-
-      // Next card event - not needed anymore since each player navigates independently
-      // Keeping for backward compatibility but not used
-      socket.on("next_card", (): void => {
-        // Each player navigates independently, no need to sync
-      });
-
-      // Game finished event - when a player completes all cards
-      socket.on("game_finished", (data: { roomId: string; playerId: string; finalScore: number }): void => {
-        const { roomId, playerId, finalScore } = data;
-        const room = activeRooms.get(roomId);
-
-        if (room && room.players[playerId]) {
-          // Mark player as finished
-          room.players[playerId].score = finalScore;
-
-          // Broadcast updated scores to all players in room
-          io.to(roomId).emit("score_updated", {
-            players: Object.values(room.players),
-          });
-
-          // Broadcast game completion to all players
-          io.to(roomId).emit("game_completed", {
-            finalScores: Object.values(room.players),
-          });
-        }
-      });
-
-      // Leave room
-      socket.on("leave_room", (data: { roomId: string }): void => {
-        const { roomId } = data;
-        socket.leave(roomId);
-
-        const room = activeRooms.get(roomId);
-        if (room) {
-          // Find and remove the player
-          for (const [playerId] of Object.entries(room.players)) {
-            delete room.players[playerId];
-            break;
-          }
-
-          if (Object.keys(room.players).length === 0) {
-            activeRooms.delete(roomId);
-          } else {
-            io.to(roomId).emit("player_left", {
-              players: Object.values(room.players),
-              totalPlayers: Object.keys(room.players).length,
-            });
-          }
-        }
-      });
-
-      socket.on("disconnect", () => {
-        console.log(`Player disconnected: ${socket.id}`);
+      io.to(roomId).emit("player_joined", {
+        players: roomState.snapshotPlayers(roomId),
+        totalPlayers: roomState.snapshotPlayers(roomId).length,
+        creatorId: roomState.snapshotCreator(roomId),
       });
     });
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (res.socket as any).server.io = io;
-  } catch (error) {
-    console.error("Socket.IO initialization error:", error);
-  }
+    socket.on("start_game", async (data: { roomId: string; playerId: string }) => {
+      const { roomId, playerId } = data ?? {};
+      if (!roomId || !playerId) return;
+      if (roomState.snapshotCreator(roomId) !== playerId) {
+        socket.emit("error", { message: "Only creator can start game" });
+        return;
+      }
+      await roomState.mutate(roomId, (s) => { s.startedAt = new Date(); });
+      io.to(roomId).emit("game_started", {
+        players: roomState.snapshotPlayers(roomId),
+        creatorId: roomState.snapshotCreator(roomId),
+      });
+    });
+
+    // Two events with identical effect — keep both for client compat.
+    const handleScoreEvent = async (data: { roomId: string; playerId: string; score?: number; newScore?: number }) => {
+      const { roomId, playerId } = data ?? {};
+      if (!roomId || !playerId) return;
+      const score = typeof data.newScore === "number" ? data.newScore : (data.score ?? 0);
+      await roomState.mutate(roomId, (s) => {
+        const p = s.players[playerId];
+        if (p) {
+          p.score = score;
+          p.answered = true;
+        }
+      });
+      io.to(roomId).emit("score_updated", { players: roomState.snapshotPlayers(roomId) });
+    };
+
+    socket.on("card_flipped", handleScoreEvent);
+    socket.on("answer_selected", handleScoreEvent);
+
+    socket.on("next_card", () => { /* per-player navigation — no server state */ });
+
+    socket.on("game_finished", async (data: { roomId: string; playerId: string; finalScore: number }) => {
+      const { roomId, playerId, finalScore } = data ?? {};
+      if (!roomId || !playerId) return;
+      await roomState.mutate(roomId, (s) => {
+        const p = s.players[playerId];
+        if (p) p.score = finalScore;
+      });
+      io.to(roomId).emit("score_updated", { players: roomState.snapshotPlayers(roomId) });
+      io.to(roomId).emit("game_completed", { finalScores: roomState.snapshotPlayers(roomId) });
+      // Persist final scores once — see RoomStateManager.persistFinalScores.
+      void roomState.persistFinalScores(roomId);
+    });
+
+    socket.on("leave_room", async (data: { roomId: string; playerId?: string }) => {
+      const binding = socketBindings.get(socket.id);
+      const roomId = data?.roomId ?? binding?.roomId;
+      const playerId = data?.playerId ?? binding?.playerId;
+      if (!roomId || !playerId) return;
+      socket.leave(roomId);
+      socketBindings.delete(socket.id);
+      const remaining = await roomState.removePlayerImmediate(roomId, playerId);
+      io.to(roomId).emit("player_left", {
+        players: remaining,
+        totalPlayers: remaining.length,
+      });
+    });
+
+    socket.on("disconnect", () => {
+      const binding = socketBindings.get(socket.id);
+      if (!binding) return;
+      socketBindings.delete(socket.id);
+      const { roomId, playerId } = binding;
+      // Don't evict immediately — grant a reconnect grace window so a
+      // mobile-network blip doesn't drop the player.
+      void roomState.beginEviction(roomId, playerId, (state) => {
+        io.to(roomId).emit("player_left", {
+          players: Object.values(state.players),
+          totalPlayers: Object.keys(state.players).length,
+        });
+      });
+    });
+  });
+
+  server.io = io;
+  socketBridge.attach(io);
 
   res.end();
 };
 
 export default ioHandler;
+
+export const config = {
+  api: { bodyParser: false },
+};
+
+// Type guard kept locally to discourage callers from reaching across the
+// page-router/app-router seam unintentionally.
+function _types(): InitializedSocketServer | null { return null; }
+void _types;

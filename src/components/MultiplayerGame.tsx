@@ -182,36 +182,11 @@ export default function MultiplayerGame({
     };
   }, [roomId, playerName, playerId, isCreator, category]);
 
-  // Poll for game status as a fallback to socket event
-  useEffect(() => {
-    if (inLobby) {
-      const pollGameStatus = setInterval(async () => {
-        try {
-          const response = await fetch("/api/rooms", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action: "GET_ROOM",
-              roomId,
-            }),
-          });
-
-          const data = await response.json();
-          if (data.success && data.room?.gameStatus === "IN_PROGRESS") {
-            console.log("🎮 [POLLING] Detected game started! Transitioning now...");
-            setGameStarted(true);
-            setInLobby(false);
-            setPlayers(data.room.players || []);
-            setCurrentIndex(0);
-          }
-        } catch (error) {
-          console.error("Error polling game status:", error);
-        }
-      }, 500); // Poll every 500ms
-
-      return () => clearInterval(pollGameStatus);
-    }
-  }, [inLobby, roomId]);
+  // The previous implementation polled /api/rooms every 500ms to detect a
+  // lobby → game transition that arrived between socket reconnects. That
+  // workaround is no longer needed: the server now emits `game_started`
+  // directly from the App Router START_GAME handler via SocketBridge, so
+  // every lobby-state client receives the event without polling.
 
   // If still in lobby, show GameLobby component
   if (inLobby && !gameStarted) {
